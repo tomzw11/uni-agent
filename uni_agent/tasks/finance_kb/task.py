@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -71,8 +72,9 @@ def _is_correct(predicted: str | None, gold: str, answer_type: str) -> bool:
 
 
 def _normalize(text: str) -> str:
-    """HotpotQA-style EM normalization: lowercase, drop articles/punct, collapse spaces."""
-    text = text.lower()
+    """HotpotQA-style EM normalization: lowercase, strip accents, drop articles/punct."""
+    text = unicodedata.normalize("NFKD", text.lower())
+    text = "".join(c for c in text if not unicodedata.combining(c))
     text = re.sub(r"\b(a|an|the)\b", " ", text)
     text = re.sub(r"[^a-z0-9\u4e00-\u9fff ]", " ", text)
     return " ".join(text.split())

@@ -76,7 +76,7 @@ from typing import TYPE_CHECKING, Any
 import aiohttp
 from pydantic import BaseModel, Field
 
-from uni_agent.agents.qwenpaw.reward import GSM8KReward, RewardFunction
+from uni_agent.agents.qwenpaw.reward import ExactMatchReward, GSM8KReward, RewardFunction
 from uni_agent.tasks.base import TaskResult
 
 if TYPE_CHECKING:
@@ -353,8 +353,10 @@ async def run_qwenpaw(
         task_timeout: Server-side timeout (seconds) for the chat task.
         poll_interval: Seconds between chat-task status polls.
         report_reward: If True, POST reward info to ``session.reward_info_url``.
-        reward_fn: Scorer for answer-correctness reward; defaults to
-            :class:`GSM8KReward`. Used when ``ground_truth`` is available.
+        reward_fn: Scorer for answer-correctness reward. Defaults to
+            :class:`ExactMatchReward` when task metadata sets ``answer_type="em"``
+            (2Wiki/HotpotQA), else :class:`GSM8KReward`. Used when ``ground_truth``
+            is available.
 
     Returns:
         TaskResult with finished status and extra info.
@@ -372,6 +374,7 @@ async def run_qwenpaw(
 
     user_message = _extract_user_message(raw_prompt)
     ground_truth = _extract_ground_truth(tools_kwargs, raw_prompt)
+    answer_type = _extract_answer_type(tools_kwargs)
 
     client = QwenPawClient(
         QwenPawConfig(
@@ -406,8 +409,9 @@ async def run_qwenpaw(
     # fall back to a completion reward (chain smoke test only).
     reward = 0.0
     if finished and ground_truth is not None:
-        scorer = reward_fn if reward_fn is not None else GSM8KReward()
-        reward = await scorer.compute(content, ground_truth)
+        if reward_fn is None:
+            reward_fn = ExactMatchReward() if answer_type == "em" else GSM8KReward()
+        reward = await reward_fn.compute(content, ground_truth)
     elif finished:
         reward = 1.0
 
@@ -504,6 +508,17 @@ def _extract_ground_truth(tools_kwargs: dict[str, Any] | None, raw_prompt: Any) 
         ground_truth = raw_prompt.get("ground_truth")
         if ground_truth is not None:
             return str(ground_truth)
+    return None
+
+
+def _extract_answer_type(tools_kwargs: dict[str, Any] | None) -> str | None:
+    """Read ``tools_kwargs.task.metadata.answer_type`` (e.g. ``"em"`` for HotpotQA-style sets)."""
+    if isinstance(tools_kwargs, dict):
+        task = tools_kwargs.get("task")
+        if isinstance(task, dict):
+            metadata = task.get("metadata")
+            if isinstance(metadata, dict) and metadata.get("answer_type") is not None:
+                return str(metadata["answer_type"])
     return None
 
 

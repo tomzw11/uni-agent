@@ -25,7 +25,7 @@ Dependencies:
 from .agent import QwenPawClient, QwenPawConfig, run_qwenpaw
 from .multi_turn import MultiTurnQwenPawRunner
 from .retry import RetryConfig, async_retry, retry_call
-from .reward import CompositeReward, GSM8KReward, RewardFunction
+from .reward import CompositeReward, ExactMatchReward, GSM8KReward, RewardFunction
 from .streaming import collect_stream_response, sse_chat_stream
 
 __all__ = [
@@ -37,6 +37,7 @@ __all__ = [
     "async_retry",
     "retry_call",
     "CompositeReward",
+    "ExactMatchReward",
     "GSM8KReward",
     "RewardFunction",
     "collect_stream_response",

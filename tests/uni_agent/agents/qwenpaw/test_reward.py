@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import pytest
 
-from uni_agent.agents.qwenpaw.reward import CompositeReward, GSM8KReward, RewardFunction
+from uni_agent.agents.qwenpaw.reward import (
+    CompositeReward,
+    ExactMatchReward,
+    GSM8KReward,
+    RewardFunction,
+)
 
 
 class TestGSM8KReward:
@@ -79,6 +84,47 @@ class TestGSM8KReward:
             "42",
         )
         assert score == 0.0
+
+
+class TestExactMatchReward:
+    """Tests for HotpotQA/2Wiki-style exact-match scoring."""
+
+    @pytest.mark.asyncio
+    async def test_accent_insensitive_match(self):
+        """Diacritics are stripped before comparison, on either side."""
+        reward = ExactMatchReward()
+        assert await reward.compute("#### Reykjavík", "Reykjavik") == 1.0
+        assert await reward.compute("#### Sao Paulo", "São Paulo") == 1.0
+
+    @pytest.mark.asyncio
+    async def test_multiple_diacritics(self):
+        """NFKD decomposition handles several accented letters at once."""
+        reward = ExactMatchReward()
+        assert await reward.compute("#### München", "Munchen") == 1.0
+
+    @pytest.mark.asyncio
+    async def test_articles_and_punctuation(self):
+        """Articles, case, and punctuation are normalized away."""
+        reward = ExactMatchReward()
+        assert await reward.compute("#### The Park Ridge, Illinois", "Park Ridge Illinois") == 1.0
+
+    @pytest.mark.asyncio
+    async def test_cjk_answer(self):
+        """CJK answers are preserved by the ASCII/CJK filter."""
+        reward = ExactMatchReward()
+        assert await reward.compute("#### 北京大学", "北京大学") == 1.0
+
+    @pytest.mark.asyncio
+    async def test_wrong_answer(self):
+        """Different answers still score zero."""
+        reward = ExactMatchReward()
+        assert await reward.compute("#### Kyushu", "Honshu") == 0.0
+
+    @pytest.mark.asyncio
+    async def test_missing_hash_format(self):
+        """No final ``#### <answer>`` line scores zero."""
+        reward = ExactMatchReward()
+        assert await reward.compute("Kyushu", "Kyushu") == 0.0
 
 
 class TestCompositeReward:

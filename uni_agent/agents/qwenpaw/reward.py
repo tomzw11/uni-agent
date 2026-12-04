@@ -8,6 +8,7 @@ protocol and passing it to ``run_qwenpaw``.
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any, Protocol
 
 
@@ -126,6 +127,54 @@ class GSM8KReward:
             return str(int(cleaned))
         except ValueError:
             return cleaned.strip()
+
+
+# ---------------------------------------------------------------------------
+# Exact-match reward (2Wiki / HotpotQA style)
+# ---------------------------------------------------------------------------
+
+
+class ExactMatchReward:
+    """HotpotQA/2Wiki-style exact-match reward.
+
+    Expects the reply's final ``#### <answer>`` line and compares it to the
+    ground truth after the same normalization the ``finance_kb`` task uses
+    (lowercase, drop articles/punctuation, collapse whitespace), so the training
+    reward and the evaluation EM share one definition.
+
+    Usage::
+
+        reward_fn = ExactMatchReward()
+        score = await reward_fn.compute("... #### Kyushu", "Kyushu")
+        # score == 1.0
+    """
+
+    async def compute(
+        self,
+        content: str,
+        ground_truth: str,
+        **kwargs: Any,
+    ) -> float:
+        predicted = self._extract_answer(content)
+        if predicted is None:
+            return 0.0
+        return 1.0 if self._normalize(predicted) == self._normalize(ground_truth) else 0.0
+
+    @staticmethod
+    def _extract_answer(content: str) -> str | None:
+        """Return the value of the last ``#### <answer>`` line, or None."""
+        for line in reversed([item.strip() for item in content.strip().splitlines()]):
+            if line.startswith("####"):
+                return line[4:].strip() or None
+        return None
+
+    @staticmethod
+    def _normalize(text: str) -> str:
+        text = unicodedata.normalize("NFKD", text.lower())
+        text = "".join(c for c in text if not unicodedata.combining(c))
+        text = re.sub(r"\b(a|an|the)\b", " ", text)
+        text = re.sub(r"[^a-z0-9\u4e00-\u9fff ]", " ", text)
+        return " ".join(text.split())
 
 
 # ---------------------------------------------------------------------------

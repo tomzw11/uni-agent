@@ -60,6 +60,7 @@ def build_agent_framework(
     config,
     gateway_manager,
     reward_loop_worker_handles=None,
+    teacher_server_manager=None,
 ) -> AgentFramework:
     """Wire the configured framework subclass over an injected gateway manager."""
     # TODO(phase-b): switch this to actor_rollout_ref.rollout.agent_framework.*
@@ -72,6 +73,7 @@ def build_agent_framework(
         gateway_manager=gateway_manager,
         processor=model_config.processor,
         reward_loop_worker_handles=reward_loop_worker_handles,
+        teacher_server_manager=teacher_server_manager,
     )
 
 
@@ -83,12 +85,20 @@ class AgentFrameworkWorker:
     is created driver-side and injected so its actors are not owned by this worker.
     """
 
-    def __init__(self, *, config, gateway_manager, reward_loop_worker_handles=None) -> None:
+    def __init__(
+        self,
+        *,
+        config,
+        gateway_manager,
+        reward_loop_worker_handles=None,
+        teacher_server_manager=None,
+    ) -> None:
         tq.init()
         self.framework = build_agent_framework(
             config=config,
             gateway_manager=gateway_manager,
             reward_loop_worker_handles=reward_loop_worker_handles,
+            teacher_server_manager=teacher_server_manager,
         )
 
     async def generate_sequences(self, prompts) -> None:
@@ -119,17 +129,21 @@ class AgentFrameworkRolloutAdapter:
         reward_loop_worker_handles=None,
         **_,
     ) -> AgentFrameworkRolloutAdapter:
+        teacher_server_manager = None
         if teacher_client is not None:
-            raise ValueError(
-                "AgentFrameworkRolloutAdapter does not support teacher_client yet; "
-                "disable teacher policy/distillation or use an AgentLoopManager that supports it."
-            )
+            # Teacher scoring runs inside the framework worker, right before the
+            # trajectory lands in TQ, so OPD stays fully online (the teacher sees
+            # the finalized multi-turn student sequence, not a re-tokenized replay).
+            from verl.experimental.teacher_loop.teacher_manager import AsyncTeacherLLMServerManager
+
+            teacher_server_manager = AsyncTeacherLLMServerManager(config=config, teacher_client=teacher_client)
 
         gateway_manager = build_gateway_manager(config=config, llm_client=llm_client)
         framework_worker = AgentFrameworkWorker.remote(
             config=config,
             gateway_manager=gateway_manager,
             reward_loop_worker_handles=reward_loop_worker_handles,
+            teacher_server_manager=teacher_server_manager,
         )
 
         instance = cls()

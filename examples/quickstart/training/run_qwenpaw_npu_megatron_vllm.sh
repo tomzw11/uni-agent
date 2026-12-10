@@ -23,7 +23,7 @@ set -xeuo pipefail
 # (e.g. ~/Desktop/uniagent/verl), the script falls back to it automatically.
 #
 # Everything below is overridable via env, e.g.:
-#   QWENPAW_API_URL=http://10.0.0.5:8088 QWENPAW_PROVIDER_ID=<custom-provider-id> \
+#   QWENPAW_API_URL=http://localhost:8088 QWENPAW_PROVIDER_ID=<custom-provider-id> \
 #     MODEL_PATH=/data/models/Qwen3-Coder-1.7B ./examples/quickstart/training/run_qwenpaw_npu_megatron_vllm.sh
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -108,6 +108,10 @@ total_epochs=${TOTAL_EPOCHS:-10}
 save_freq=${SAVE_FREQ:-10}
 logger=${LOGGER:-"['console']"}   # add 'wandb' to log curves (needs login)
 
+# Notes:
+# - NPU(mbridge) 保守配置：关闭 GPU 脚本照搬的 flash 类 fusion，避免 vector core 异常
+# - qwenpaw runner: provider base_url is instance-global, so cap concurrency at 1
+# - NPU 保守配置：vllm-ascend 静态 graph 下必须关 chunked prefill，且禁止释放 cache engine
 python3 -m verl.trainer.main_ppo \
     --config-name=ppo_megatron_trainer \
     trainer.use_v1=True \
@@ -151,7 +155,6 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.actor.megatron.tensor_model_parallel_size=${train_tp} \
     actor_rollout_ref.actor.megatron.pipeline_model_parallel_size=${train_pp} \
     actor_rollout_ref.actor.megatron.context_parallel_size=${train_cp} \
-    # NPU(mbridge) 保守配置：关闭 GPU 脚本照搬的 flash 类 fusion，避免 vector core 异常
     +actor_rollout_ref.actor.megatron.override_transformer_config.apply_rope_fusion=False \
     +actor_rollout_ref.actor.megatron.override_transformer_config.masked_softmax_fusion=False \
     +actor_rollout_ref.actor.megatron.override_transformer_config.bias_activation_fusion=False \
@@ -173,7 +176,6 @@ python3 -m verl.trainer.main_ppo \
     ++actor_rollout_ref.rollout.agent.agent_loop_manager_class=uni_agent.framework.entry.AgentFrameworkRolloutAdapter \
     ++actor_rollout_ref.rollout.custom.agent_framework.gateway_count=${GATEWAY_COUNT} \
     ++actor_rollout_ref.rollout.custom.agent_framework.log_dir=${AGENT_LOG_DIR} \
-    # qwenpaw runner: provider base_url is instance-global, so cap concurrency at 1
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.qwenpaw.runner_fqn=uni_agent.agents.qwenpaw.agent.run_qwenpaw \
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.qwenpaw.dispatch_mode=inline_async \
     ++actor_rollout_ref.rollout.custom.agent_framework.agent_runners.qwenpaw.max_concurrent_sessions=1 \
@@ -189,7 +191,6 @@ python3 -m verl.trainer.main_ppo \
     actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp} \
     actor_rollout_ref.rollout.prompt_length=${max_prompt_length} \
     actor_rollout_ref.rollout.response_length=${max_response_length} \
-    # NPU 保守配置：vllm-ascend 静态 graph 下必须关 chunked prefill，且禁止释放 cache engine
     actor_rollout_ref.rollout.enable_chunked_prefill=False \
     actor_rollout_ref.rollout.max_num_batched_tokens=$((max_prompt_length + max_response_length)) \
     actor_rollout_ref.rollout.max_model_len=$((max_prompt_length + max_response_length)) \

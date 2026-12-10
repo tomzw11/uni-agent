@@ -34,6 +34,10 @@ from .multi_modal_postprocess import compute_multi_modal_inputs, compute_positio
 logger = logging.getLogger(__name__)
 
 
+class TeacherScoringError(RuntimeError):
+    """Teacher scoring hit a configuration/tokenizer invariant; never per-sample recoverable."""
+
+
 class AgentRunner(Protocol):
     """Callable contract for OpenAI-compatible agent runners."""
 
@@ -140,6 +144,40 @@ def _short_failure_reason(error: BaseException) -> str:
     return f"{error.__class__.__name__}:{message}"[:512]
 
 
+def _validate_teacher_alignment(
+    sequence_ids: list[int],
+    teacher_ids: torch.Tensor,
+    teacher_logprobs: torch.Tensor,
+) -> None:
+    """Fail fast when teacher tokenization does not match the student sequence.
+
+    vLLM teacher scoring is next-token: entry ``j`` holds the logprob of
+    ``sequence_ids[j + 1]``, and the final entry is a dummy. For ``k1``/``k3``
+    (``prompt_logprobs=0``) the id column is the actual token, so a mismatch means
+    student and teacher tokenizers diverge and every teacher logprob is misaligned.
+    """
+    if teacher_logprobs.shape[0] != len(sequence_ids):
+        raise TeacherScoringError(
+            f"teacher logprob length {teacher_logprobs.shape[0]} != sequence length {len(sequence_ids)}"
+        )
+    if teacher_ids.dim() != 2 or teacher_ids.shape[1] != 1:
+        return  # top-k mode: ids are ranked candidates, not the sequence token.
+    if teacher_ids.shape[0] != len(sequence_ids):
+        raise TeacherScoringError(
+            f"teacher id length {teacher_ids.shape[0]} != sequence length {len(sequence_ids)}"
+        )
+    observed = teacher_ids[:-1, 0].detach().to(device="cpu", dtype=torch.int64)
+    expected = torch.tensor(sequence_ids[1:], dtype=torch.int64)
+    mismatched = (observed != expected).nonzero()
+    if mismatched.numel() > 0:
+        position = int(mismatched[0].item())
+        raise TeacherScoringError(
+            "teacher/student tokenizer mismatch: first divergence at sequence position "
+            f"{position + 1} (student={sequence_ids[position + 1]}, teacher={int(observed[position])}); "
+            "use the same tokenizer for student and teacher."
+        )
+
+
 def _select_session_trajectories(
     session_id: str,
     trajectories: list[Trajectory],
@@ -231,6 +269,9 @@ def _list_of_tq_fields_to_tensordict(fields: list[dict[str, object]]) -> TensorD
             continue
         if key == "routed_experts":
             ragged_idx = 1  # [seq, layers, topk]: ragged on the sequence dim
+        elif key in ("teacher_logprobs", "teacher_ids"):
+            # [seq, 1] (or [seq, topk]): ragged on the sequence dim, NOT on the trailing dim.
+            ragged_idx = 1
         elif key == "position_ids" and values[0].dim() == 2:
             ragged_idx = 2
         else:
@@ -296,6 +337,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         rollout_config=None,
         log_dir: str | None = None,
         mask_unfinished_episode: bool = False,
+        teacher_server_manager=None,
     ):
         self.gateway_manager = gateway_manager
         self.runner_registry = runner_registry
@@ -313,6 +355,9 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         self._semaphore_loop: asyncio.AbstractEventLoop | None = None
         self._log_dir = log_dir
         self._mask_unfinished_episode = mask_unfinished_episode
+        # Set only when distillation is enabled; teacher logprobs are attached to
+        # train-partition trajectories right before they are written to TQ.
+        self.teacher_server_manager = teacher_server_manager
 
     @classmethod
     def from_config(
@@ -322,6 +367,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         gateway_manager,
         processor=None,
         reward_loop_worker_handles=None,
+        teacher_server_manager=None,
     ) -> OpenAICompatibleAgentFramework:
         # TODO(phase-b): switch this to actor_rollout_ref.rollout.agent_framework.*
         af_cfg = OmegaConf.select(config, "actor_rollout_ref.rollout.custom.agent_framework", default={}) or {}
@@ -354,6 +400,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
             rollout_config=config.actor_rollout_ref.rollout,
             log_dir=log_dir,
             mask_unfinished_episode=mask_unfinished_episode,
+            teacher_server_manager=teacher_server_manager,
         )
 
     def _build_session_sampling_params(
@@ -545,6 +592,10 @@ class OpenAICompatibleAgentFramework(AgentFramework):
                     global_steps=global_steps,
                     partition_id=partition_id,
                 )
+            except TeacherScoringError:
+                # Config/tokenizer invariants, not a per-sample rollout failure: abort
+                # instead of silently dropping batches until the trainer starves.
+                raise
             except Exception as e:
                 logger.exception(f"TQ write failed for uid={uid} session={session_index}: {e}")
                 failed_sessions += 1
@@ -888,6 +939,7 @@ class OpenAICompatibleAgentFramework(AgentFramework):
         keys = []
         fields = []
         tags = []
+        teacher_outputs = await self._compute_teacher_outputs(trajectories, partition_id=partition_id)
         for index, trajectory in enumerate(trajectories):
             field, tag = self._trajectory_to_tq_field_and_tag(
                 trajectory=trajectory,
@@ -896,6 +948,8 @@ class OpenAICompatibleAgentFramework(AgentFramework):
                 global_steps=global_steps,
                 uid=uid,
             )
+            if teacher_outputs is not None:
+                field["teacher_ids"], field["teacher_logprobs"] = teacher_outputs[index]
             keys.append(f"{uid}_{session_index}_{index}")
             fields.append(field)
             tags.append(tag)
@@ -906,6 +960,37 @@ class OpenAICompatibleAgentFramework(AgentFramework):
             tags=tags,
             partition_id=partition_id,
         )
+
+    async def _compute_teacher_outputs(
+        self,
+        trajectories: list[Trajectory],
+        *,
+        partition_id: str,
+    ) -> list[tuple[torch.Tensor, torch.Tensor]] | None:
+        """Score finalized trajectories with the distillation teacher.
+
+        Runs online on the final ``prompt_ids + response_ids`` sequence, so rollbacks and
+        continuation turns are already reflected in the token truth the teacher sees
+        (mirrors ``AgentLoopWorker._compute_teacher_logprobs``). Validation batches are
+        skipped: their logprobs never enter the loss.
+        """
+        if self.teacher_server_manager is None or partition_id != "train":
+            return None
+
+        outputs = []
+        for trajectory in trajectories:
+            sequence_ids = list(trajectory.prompt_ids) + list(trajectory.response_ids)
+            teacher_ids, teacher_logprobs = await self.teacher_server_manager.compute_teacher_logprobs_single(
+                sequence_ids=sequence_ids,
+            )
+            _validate_teacher_alignment(sequence_ids, teacher_ids, teacher_logprobs)
+            outputs.append((teacher_ids, teacher_logprobs))
+        logger.info(
+            "teacher scored %s trajectory(ies): seq_lens=%s",
+            len(outputs),
+            [len(trajectory.prompt_ids) + len(trajectory.response_ids) for trajectory in trajectories],
+        )
+        return outputs
 
     def _trajectory_to_tq_field_and_tag(
         self,
